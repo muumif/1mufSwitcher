@@ -153,13 +153,13 @@ Standalone executables (no Python install needed) are built on demand via
 GitHub Actions rather than committed to the repo:
 
 1. In the GitHub repo, open the **Actions** tab → **Build client** →
-   **Run workflow**.
-2. Once it finishes, open the run and download
-   `1mufSwitcher-windows-x64.exe` (Windows) or
+   **Run workflow**, and enter a version (e.g. `0.1.0`).
+2. Once it finishes, a GitHub **Release** tagged `v0.1.0` appears with
+   `1mufSwitcher-windows-x64.exe` (Windows) and
    `1mufSwitcher-macos-arm64.zip` (macOS, Apple Silicon only — Intel Macs
-   aren't built) from its **Artifacts** list.
+   aren't built) attached.
 3. Distribute those files manually; there's no auto-update, so users
-   re-download a new build themselves when one is needed.
+   re-download a new release themselves when one is needed.
 
 The build itself is `packaging/antenna_switch.spec` (a PyInstaller spec)
 driven by `.github/workflows/build.yml`. To build locally instead:

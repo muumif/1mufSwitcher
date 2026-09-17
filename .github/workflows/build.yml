@@ -1,10 +1,15 @@
 name: Build client
 
 # Manual, on-demand builds for distribution -- not tied to pushes/tags.
-# Download the resulting binaries from this run's Artifacts list in the
-# Actions tab once it finishes. See README.md's "Packaged builds" section.
+# Triggering this creates a GitHub Release (tagged vX.Y.Z from the version
+# input below) in this repo with both binaries attached. See README.md's
+# "Packaged builds" section.
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version being released, e.g. 0.1.0 (creates/updates tag vX.Y.Z)"
+        required: true
 
 jobs:
   build:
@@ -19,9 +24,9 @@ jobs:
             artifact_name: 1mufSwitcher-macos-arm64.zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -41,8 +46,29 @@ jobs:
         # and permissions correctly.
         run: ditto -c -k --sequesterRsrc --keepParent dist/1mufSwitcher.app ${{ matrix.artifact_name }}
 
-      - uses: actions/upload-artifact@v4
+      # Short-lived handoff to the release job below, not meant as the
+      # long-term download location -- the GitHub Release is.
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
-          retention-days: 30
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          files: |
+            dist/1mufSwitcher-windows-x64.exe
+            dist/1mufSwitcher-macos-arm64.zip
