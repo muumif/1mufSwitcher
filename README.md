@@ -147,6 +147,26 @@ discovery, hotkeys, the OmniRig poller and band-plan/auto-switch logic, and
 `ui/` for the windows/dialogs); `client/antenna_switch_client.py` is a thin
 launcher — run that file directly.
 
+### Packaged builds
+
+Standalone executables (no Python install needed) are built on demand via
+GitHub Actions rather than committed to the repo:
+
+1. In the GitHub repo, open the **Actions** tab → **Build client** →
+   **Run workflow**.
+2. Once it finishes, open the run and download
+   `1mufSwitcher-windows-x64.exe` (Windows) or
+   `1mufSwitcher-macos-arm64.zip` (macOS, Apple Silicon only — Intel Macs
+   aren't built) from its **Artifacts** list.
+3. Distribute those files manually; there's no auto-update, so users
+   re-download a new build themselves when one is needed.
+
+The build itself is `packaging/antenna_switch.spec` (a PyInstaller spec)
+driven by `.github/workflows/build.yml`. To build locally instead:
+`pip install -r client/requirements.txt pyinstaller && pyinstaller
+packaging/antenna_switch.spec` — output lands in `dist/`. PyInstaller
+doesn't cross-compile, so a given machine can only build for its own OS.
+
 ### Device browser
 
 The app opens on a device list, not directly on a control screen, since a

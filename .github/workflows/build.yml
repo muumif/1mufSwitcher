@@ -1,0 +1,48 @@
+name: Build client
+
+# Manual, on-demand builds for distribution -- not tied to pushes/tags.
+# Download the resulting binaries from this run's Artifacts list in the
+# Actions tab once it finishes. See README.md's "Packaged builds" section.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: 1mufSwitcher-windows-x64.exe
+          # macos-14 is Apple Silicon (arm64); PyInstaller doesn't
+          # cross-compile, so this must run natively on an arm64 runner.
+          - os: macos-14
+            artifact_name: 1mufSwitcher-macos-arm64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r client/requirements.txt pyinstaller
+
+      - name: Build
+        run: pyinstaller packaging/antenna_switch.spec
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: Rename-Item dist/1mufSwitcher.exe ${{ matrix.artifact_name }}
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        # ditto (not plain zip) to preserve the .app bundle's structure
+        # and permissions correctly.
+        run: ditto -c -k --sequesterRsrc --keepParent dist/1mufSwitcher.app ${{ matrix.artifact_name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+          retention-days: 30
