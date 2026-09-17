@@ -14,6 +14,8 @@
 
 #include <SPI.h>
 #include <Ethernet.h>
+#include <EthernetUdp.h>
+#include <EEPROM.h>
 
 // ============================================================================
 // Configuration
@@ -47,11 +49,57 @@ static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
 #define DEFAULT_BOOT_ANTENNA 1
 
 // --- TCP server ---
-// The W5500 has 8 hardware sockets total. One is permanently reserved by the
-// listening EthernetServer, leaving 7 sockets available for connected clients.
-#define MAX_CLIENTS 7
-#define CMD_BUF_LEN 32
+// The W5500 has 8 hardware sockets total: one reserved for the listening
+// EthernetServer, one reserved for the UDP discovery responder (see below),
+// leaving 6 sockets available for connected TCP clients.
+#define MAX_CLIENTS 6
+#define CMD_BUF_LEN 48
 #define CMD_QUEUE_LEN 8   // >= MAX_CLIENTS so one full read-pass can't overflow it
+
+// --- Device identity & UDP discovery ---
+// Lets a client on the same subnet find this device's IP without the user
+// typing it in: the client broadcasts DISCOVERY_MAGIC on DISCOVERY_PORT, and
+// every switch that hears it replies (unicast) with its name/serial/
+// firmware/TCP port. This is connectionless and unauthenticated by design
+// (the reply carries nothing sensitive) -- devices behind a routed VLAN or a
+// VPN like Tailscale won't be found this way, since broadcast doesn't cross
+// those boundaries; add them to the client's device list manually by IP
+// instead (see README).
+// Bump this with any change to protocol-visible behavior (a new command, a
+// changed reply format, a changed validation rule, etc.) -- it's the only
+// way a client (or a person on the AT-16) can tell which firmware is
+// actually running on a given device, since it's reported over both the
+// TCP protocol (VERSION) and UDP discovery. Not tied to EEPROM_MAGIC_BYTE,
+// which is a separate, narrower concern (only the on-flash config layout).
+// See CLAUDE.md for the versioning policy.
+#define FIRMWARE_VERSION "1.0.0"
+#define MAX_DEVICE_NAME_LEN 24
+#define DEVICE_NAME_BUF_LEN (MAX_DEVICE_NAME_LEN + 1)
+#define DEFAULT_DEVICE_NAME "Antenna Switch"
+#define DISCOVERY_PORT 5001
+#define DISCOVERY_MAGIC "ANTSWITCH_DISCOVER"
+
+// --- Antenna labels, active flags, and admin password ---
+// This device config (labels, which antennas are active, and the admin
+// password gating changes to either) lives on the device itself, in
+// flash-backed EEPROM emulation, not in any client's local config, so a
+// client that has never connected before still sees the real names and
+// which ports are safe to select as soon as it connects.
+#define MAX_LABEL_LEN 24
+#define LABEL_BUF_LEN (MAX_LABEL_LEN + 1)
+#define MAX_PASSWORD_LEN 32
+#define PASSWORD_BUF_LEN (MAX_PASSWORD_LEN + 1)
+// Also large enough to hold label text; used as the generic "free text"
+// argument buffer for AUTH / SETLABEL / SETPASSWORD.
+#define TEXT_ARG_LEN PASSWORD_BUF_LEN
+// Ship-default admin password; change it immediately via SETPASSWORD (see
+// README) once the device is on the network.
+#define DEFAULT_ADMIN_PASSWORD "admin"
+// Bumped whenever the EEPROM record's layout changes, so a device upgraded
+// from older firmware reinitializes to defaults rather than misreading old
+// bytes as fields that didn't exist yet.
+#define EEPROM_MAGIC_BYTE 0xA7
+#define EEPROM_SIZE (1 + 6 * LABEL_BUF_LEN + 6 + PASSWORD_BUF_LEN + DEVICE_NAME_BUF_LEN)
 
 // --- Link supervision ---
 #define LINK_CHECK_INTERVAL_MS 2000
@@ -78,13 +126,20 @@ static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
 // Data structures
 // ============================================================================
 
-enum CmdType : uint8_t { CMD_SET, CMD_GET, CMD_PING, CMD_ERR };
+enum CmdType : uint8_t {
+  CMD_SET, CMD_GET, CMD_PING, CMD_ERR,
+  CMD_SETLABEL, CMD_GETLABELS,
+  CMD_AUTH, CMD_SETACTIVE, CMD_SETPASSWORD,
+  CMD_GETNAME, CMD_SETNAME, CMD_GETSERIAL, CMD_GETVERSION
+};
 
 struct QueuedCommand {
   int8_t clientIdx;
   CmdType type;
-  int8_t arg;
+  int8_t arg;         // antenna number (SET/SETLABEL/SETACTIVE)
+  int8_t arg2;         // active flag (0/1), SETACTIVE only
   char errMsg[24];
+  char textArg[TEXT_ARG_LEN];  // label text (SETLABEL) or password (AUTH/SETPASSWORD)
 };
 
 struct ClientBuffer {
@@ -97,6 +152,7 @@ EthernetServer server(TCP_PORT);
 EthernetClient clients[MAX_CLIENTS];
 bool slotUsed[MAX_CLIENTS];
 ClientBuffer clientBufs[MAX_CLIENTS];
+EthernetUDP discoveryUdp;
 
 QueuedCommand cmdQueue[CMD_QUEUE_LEN];
 uint8_t qHead = 0, qTail = 0, qCount = 0;
@@ -104,6 +160,18 @@ uint8_t qHead = 0, qTail = 0, qCount = 0;
 // 0 is a boot-only sentinel meaning "no relay energized yet"; it is never a
 // valid SET argument and is never reported to clients once setup() finishes.
 int8_t currentState = 0;
+
+char antennaLabels[6][LABEL_BUF_LEN];
+bool antennaActive[6];
+char adminPassword[PASSWORD_BUF_LEN];
+char deviceName[DEVICE_NAME_BUF_LEN];
+// Derived from MAC_ADDR at boot (not persisted -- it's not user data, and
+// recomputing it is free), formatted like "EF-10-32".
+char deviceSerial[9];
+// Authentication is per-TCP-connection, not persisted: a client must send
+// AUTH again after every (re)connect before SETLABEL/SETACTIVE/SETPASSWORD
+// will be accepted from it.
+bool clientAuthed[MAX_CLIENTS];
 
 unsigned long lastLinkCheck = 0;
 unsigned long lastForceReinit = 0;
@@ -128,6 +196,23 @@ void sendTo(int i, const char *msg);
 void sendStateTo(int i);
 void broadcastState();
 void checkLinkAndReinitIfNeeded();
+void loadDeviceConfig();
+void saveDeviceConfig();
+void setLabel(int8_t n, const char *text);
+void setActive(int8_t n, bool active);
+void setAdminPassword(const char *newPassword);
+void setDeviceName(const char *text);
+void buildLabelsMessage(char *out, size_t outLen);
+void sendLabelsTo(int i);
+void broadcastLabels();
+void buildActiveMessage(char *out, size_t outLen);
+void sendActiveTo(int i);
+void broadcastActive();
+void sendNameTo(int i);
+void broadcastName();
+void sendSerialTo(int i);
+void sendVersionTo(int i);
+void serviceDiscovery();
 
 // ============================================================================
 // setup()
@@ -137,6 +222,13 @@ void setup() {
   // Safe boot: relays must be driven off before anything else runs, so the
   // AT-16 never sees a floating/undefined control line as "selected".
   safeAllRelaysOff();
+
+  // Device config (labels, active flags, admin password, device name) is
+  // the device's own persistent state, independent of relay wiring, so it
+  // can be loaded before anything network-related.
+  loadDeviceConfig();
+  snprintf(deviceSerial, sizeof(deviceSerial), "%02X-%02X-%02X",
+           MAC_ADDR[3], MAC_ADDR[4], MAC_ADDR[5]);
 
 #if DEBUG_SERIAL
   Serial.begin(115200);
@@ -149,9 +241,29 @@ void setup() {
 
   // Select the default antenna before the network comes up, so no client can
   // ever observe the boot-only currentState==0 sentinel. currentState is
-  // still 0 here, so doSwitch() energizes DEFAULT_BOOT_ANTENNA directly with
+  // still 0 here, so doSwitch() energizes the chosen antenna directly with
   // no de-energize step (nothing else is active yet).
-  doSwitch(DEFAULT_BOOT_ANTENNA);
+  //
+  // If DEFAULT_BOOT_ANTENNA has been marked inactive (no antenna physically
+  // connected), boot onto the first active antenna instead, so the device
+  // never automatically energizes a port an admin has flagged as unsafe. If
+  // every antenna is inactive there is nothing safe to fall back to, so it
+  // boots onto DEFAULT_BOOT_ANTENNA anyway -- this protocol has no "all off"
+  // state, and the hardware always energizes exactly one relay.
+  int8_t bootAntenna = DEFAULT_BOOT_ANTENNA;
+  if (!antennaActive[bootAntenna - 1]) {
+    int8_t firstActive = 0;
+    for (int8_t i = 1; i <= 6; i++) {
+      if (antennaActive[i - 1]) { firstActive = i; break; }
+    }
+    if (firstActive != 0) {
+      DBGLN("Default boot antenna is inactive; selecting first active antenna instead");
+      bootAntenna = firstActive;
+    } else {
+      DBGLN("All antennas marked inactive; booting onto configured default anyway");
+    }
+  }
+  doSwitch(bootAntenna);
 
   initEthernet();
 
@@ -159,6 +271,7 @@ void setup() {
     slotUsed[i] = false;
     clientBufs[i].len = 0;
     clientBufs[i].overflowed = false;
+    clientAuthed[i] = false;
   }
 
   DBG("Ready. Listening on ");
@@ -194,6 +307,7 @@ void initEthernet() {
   // Static-IP overload: avoids the multi-second blocking DHCP timeout.
   Ethernet.begin(const_cast<uint8_t *>(MAC_ADDR), LOCAL_IP, GATEWAY_IP, GATEWAY_IP, SUBNET_MASK);
   server.begin();
+  discoveryUdp.begin(DISCOVERY_PORT);
 }
 
 // ============================================================================
@@ -203,6 +317,7 @@ void initEthernet() {
 void loop() {
   handleAccept();
   serviceClients();
+  serviceDiscovery();
 
   if (qCount > 0) {
     QueuedCommand cmd = dequeue();
@@ -238,6 +353,7 @@ void freeSlot(int i) {
     slotUsed[i] = false;
     clientBufs[i].len = 0;
     clientBufs[i].overflowed = false;
+    clientAuthed[i] = false;
     DBG("Client disconnected, slot ");
     DBGLN(i);
   }
@@ -258,11 +374,17 @@ void handleAccept() {
   slotUsed[slot] = true;
   clientBufs[slot].len = 0;
   clientBufs[slot].overflowed = false;
+  clientAuthed[slot] = false;
 
   DBG("Client connected, slot ");
   DBGLN(slot);
 
   sendStateTo(slot);
+  sendLabelsTo(slot);
+  sendActiveTo(slot);
+  sendNameTo(slot);
+  sendSerialTo(slot);
+  sendVersionTo(slot);
 }
 
 void serviceClients() {
@@ -327,12 +449,17 @@ static bool tokenEquals(const char *token, const char *upperVerb) {
 }
 
 void parseAndEnqueue(int clientIdx, char *line) {
-  // Tokenize on whitespace: verb, then optional argument.
+  // Tokenize on whitespace: verb first. Each branch below then pulls
+  // exactly the arguments its own grammar needs via its own strtok(nullptr,
+  // ...) calls -- there is no shared pre-fetched argument, so no branch can
+  // accidentally consume a token another branch still needed.
   char *verb = strtok(line, " \t");
-  char *argStr = strtok(nullptr, " \t");
 
   QueuedCommand cmd;
   cmd.clientIdx = clientIdx;
+  cmd.arg = 0;
+  cmd.arg2 = 0;
+  cmd.textArg[0] = '\0';
 
   if (verb == nullptr) {
     cmd.type = CMD_ERR;
@@ -343,6 +470,7 @@ void parseAndEnqueue(int clientIdx, char *line) {
   }
 
   if (tokenEquals(verb, "SET")) {
+    char *argStr = strtok(nullptr, " \t");
     if (argStr == nullptr) {
       cmd.type = CMD_ERR;
       strncpy(cmd.errMsg, "SET requires arg 1-6", sizeof(cmd.errMsg) - 1);
@@ -368,6 +496,112 @@ void parseAndEnqueue(int clientIdx, char *line) {
     cmd.type = CMD_GET;
   } else if (tokenEquals(verb, "PING")) {
     cmd.type = CMD_PING;
+  } else if (tokenEquals(verb, "LABELS")) {
+    cmd.type = CMD_GETLABELS;
+  } else if (tokenEquals(verb, "NAME")) {
+    cmd.type = CMD_GETNAME;
+  } else if (tokenEquals(verb, "SERIAL")) {
+    cmd.type = CMD_GETSERIAL;
+  } else if (tokenEquals(verb, "VERSION")) {
+    cmd.type = CMD_GETVERSION;
+  } else if (tokenEquals(verb, "AUTH")) {
+    // Password is a single whitespace-delimited token (no spaces allowed).
+    char *argStr = strtok(nullptr, " \t");
+    if (argStr == nullptr || argStr[0] == '\0') {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "AUTH requires password", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else {
+      cmd.type = CMD_AUTH;
+      strncpy(cmd.textArg, argStr, TEXT_ARG_LEN - 1);
+      cmd.textArg[TEXT_ARG_LEN - 1] = '\0';
+    }
+  } else if (tokenEquals(verb, "SETLABEL")) {
+    // Antenna number, then label text, e.g. "SETLABEL 3 40m dipole". The
+    // label text is the rest of the line, spaces included, so it is grabbed
+    // as a single trailing token.
+    char *argStr = strtok(nullptr, " \t");
+    char *text = strtok(nullptr, "");
+
+    bool numeric = argStr != nullptr;
+    for (size_t i = 0; numeric && argStr[i] != '\0'; i++) {
+      if (argStr[i] < '0' || argStr[i] > '9') { numeric = false; break; }
+    }
+    long n = numeric ? atol(argStr) : -1;
+
+    if (!numeric || n < 1 || n > 6) {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "SETLABEL needs n 1-6", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else if (text == nullptr || text[0] == '\0') {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "text required", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else {
+      cmd.type = CMD_SETLABEL;
+      cmd.arg = (int8_t)n;
+      strncpy(cmd.textArg, text, TEXT_ARG_LEN - 1);
+      cmd.textArg[TEXT_ARG_LEN - 1] = '\0';
+      // '|' is the LABELS reply delimiter; strip it so a label can never
+      // corrupt the wire format.
+      for (char *p = cmd.textArg; *p != '\0'; p++) {
+        if (*p == '|') *p = '-';
+      }
+    }
+  } else if (tokenEquals(verb, "SETACTIVE")) {
+    // Antenna number, then a "0" or "1" flag.
+    char *argStr = strtok(nullptr, " \t");
+    char *flagStr = strtok(nullptr, " \t");
+
+    bool numeric = argStr != nullptr;
+    for (size_t i = 0; numeric && argStr[i] != '\0'; i++) {
+      if (argStr[i] < '0' || argStr[i] > '9') { numeric = false; break; }
+    }
+    long n = numeric ? atol(argStr) : -1;
+
+    if (!numeric || n < 1 || n > 6) {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "SETACTIVE needs n 1-6", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else if (flagStr == nullptr || flagStr[1] != '\0' ||
+               (flagStr[0] != '0' && flagStr[0] != '1')) {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "SETACTIVE needs 0 or 1", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else {
+      cmd.type = CMD_SETACTIVE;
+      cmd.arg = (int8_t)n;
+      cmd.arg2 = (flagStr[0] == '1') ? 1 : 0;
+    }
+  } else if (tokenEquals(verb, "SETPASSWORD")) {
+    // New password is a single whitespace-delimited token (no spaces
+    // allowed).
+    char *argStr = strtok(nullptr, " \t");
+    if (argStr == nullptr || argStr[0] == '\0') {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "SETPASSWORD needs text", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else {
+      cmd.type = CMD_SETPASSWORD;
+      strncpy(cmd.textArg, argStr, TEXT_ARG_LEN - 1);
+      cmd.textArg[TEXT_ARG_LEN - 1] = '\0';
+    }
+  } else if (tokenEquals(verb, "SETNAME")) {
+    // Device name is the rest of the line, spaces included, e.g.
+    // "SETNAME Marko 1".
+    char *text = strtok(nullptr, "");
+    if (text == nullptr || text[0] == '\0') {
+      cmd.type = CMD_ERR;
+      strncpy(cmd.errMsg, "SETNAME requires text", sizeof(cmd.errMsg) - 1);
+      cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
+    } else {
+      cmd.type = CMD_SETNAME;
+      strncpy(cmd.textArg, text, TEXT_ARG_LEN - 1);
+      cmd.textArg[TEXT_ARG_LEN - 1] = '\0';
+      for (char *p = cmd.textArg; *p != '\0'; p++) {
+        if (*p == '|') *p = '-';
+      }
+    }
   } else {
     cmd.type = CMD_ERR;
     strncpy(cmd.errMsg, "unknown command", sizeof(cmd.errMsg) - 1);
@@ -399,6 +633,12 @@ QueuedCommand dequeue() {
 void executeCommand(const QueuedCommand &cmd) {
   switch (cmd.type) {
     case CMD_SET:
+      if (!antennaActive[cmd.arg - 1]) {
+        // Refuse to energize a port an admin has flagged as having nothing
+        // connected -- this is the whole point of the active flag.
+        sendTo(cmd.clientIdx, "ERR antenna not active");
+        break;
+      }
       doSwitch(cmd.arg);
       broadcastState();
       break;
@@ -407,6 +647,60 @@ void executeCommand(const QueuedCommand &cmd) {
       break;
     case CMD_PING:
       sendTo(cmd.clientIdx, "PONG");
+      break;
+    case CMD_GETLABELS:
+      sendLabelsTo(cmd.clientIdx);
+      sendActiveTo(cmd.clientIdx);
+      break;
+    case CMD_AUTH:
+      if (strcmp(cmd.textArg, adminPassword) == 0) {
+        clientAuthed[cmd.clientIdx] = true;
+        sendTo(cmd.clientIdx, "AUTHOK");
+      } else {
+        clientAuthed[cmd.clientIdx] = false;
+        sendTo(cmd.clientIdx, "AUTHERR bad password");
+      }
+      break;
+    case CMD_SETLABEL:
+      if (!clientAuthed[cmd.clientIdx]) {
+        sendTo(cmd.clientIdx, "ERR not authorized");
+        break;
+      }
+      setLabel(cmd.arg, cmd.textArg);
+      broadcastLabels();
+      break;
+    case CMD_SETACTIVE:
+      if (!clientAuthed[cmd.clientIdx]) {
+        sendTo(cmd.clientIdx, "ERR not authorized");
+        break;
+      }
+      setActive(cmd.arg, cmd.arg2 != 0);
+      broadcastActive();
+      break;
+    case CMD_SETPASSWORD:
+      if (!clientAuthed[cmd.clientIdx]) {
+        sendTo(cmd.clientIdx, "ERR not authorized");
+        break;
+      }
+      setAdminPassword(cmd.textArg);
+      sendTo(cmd.clientIdx, "PWOK");
+      break;
+    case CMD_GETNAME:
+      sendNameTo(cmd.clientIdx);
+      break;
+    case CMD_SETNAME:
+      if (!clientAuthed[cmd.clientIdx]) {
+        sendTo(cmd.clientIdx, "ERR not authorized");
+        break;
+      }
+      setDeviceName(cmd.textArg);
+      broadcastName();
+      break;
+    case CMD_GETSERIAL:
+      sendSerialTo(cmd.clientIdx);
+      break;
+    case CMD_GETVERSION:
+      sendVersionTo(cmd.clientIdx);
       break;
     case CMD_ERR: {
       char msg[32];
@@ -464,6 +758,217 @@ void broadcastState() {
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (slotUsed[i]) sendTo(i, msg);
   }
+}
+
+// ============================================================================
+// Device config: labels, active flags, admin password, device name
+// (flash-backed EEPROM)
+// ============================================================================
+//
+// EEPROM layout: [magic byte][6 labels][6 active flags][password][device
+// name], written and read as one contiguous blob. Writes are infrequent
+// (manual admin actions), so there's no need to track dirty sub-ranges --
+// every change just rewrites the whole blob.
+
+void loadDeviceConfig() {
+  EEPROM.begin(EEPROM_SIZE);
+
+  if (EEPROM.read(0) != EEPROM_MAGIC_BYTE) {
+    DBGLN("No stored device config found, writing defaults");
+    for (int i = 0; i < 6; i++) {
+      snprintf(antennaLabels[i], LABEL_BUF_LEN, "Antenna %d", i + 1);
+      antennaActive[i] = true;
+    }
+    strncpy(adminPassword, DEFAULT_ADMIN_PASSWORD, PASSWORD_BUF_LEN - 1);
+    adminPassword[PASSWORD_BUF_LEN - 1] = '\0';
+    strncpy(deviceName, DEFAULT_DEVICE_NAME, DEVICE_NAME_BUF_LEN - 1);
+    deviceName[DEVICE_NAME_BUF_LEN - 1] = '\0';
+    saveDeviceConfig();
+    return;
+  }
+
+  int addr = 1;
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < LABEL_BUF_LEN; j++) {
+      antennaLabels[i][j] = (char)EEPROM.read(addr++);
+    }
+    antennaLabels[i][LABEL_BUF_LEN - 1] = '\0';  // guard against corrupt flash
+  }
+  for (int i = 0; i < 6; i++) {
+    antennaActive[i] = EEPROM.read(addr++) != 0;
+  }
+  for (int j = 0; j < PASSWORD_BUF_LEN; j++) {
+    adminPassword[j] = (char)EEPROM.read(addr++);
+  }
+  adminPassword[PASSWORD_BUF_LEN - 1] = '\0';  // guard against corrupt flash
+  for (int j = 0; j < DEVICE_NAME_BUF_LEN; j++) {
+    deviceName[j] = (char)EEPROM.read(addr++);
+  }
+  deviceName[DEVICE_NAME_BUF_LEN - 1] = '\0';  // guard against corrupt flash
+}
+
+void saveDeviceConfig() {
+  EEPROM.write(0, EEPROM_MAGIC_BYTE);
+  int addr = 1;
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < LABEL_BUF_LEN; j++) {
+      EEPROM.write(addr++, antennaLabels[i][j]);
+    }
+  }
+  for (int i = 0; i < 6; i++) {
+    EEPROM.write(addr++, antennaActive[i] ? 1 : 0);
+  }
+  for (int j = 0; j < PASSWORD_BUF_LEN; j++) {
+    EEPROM.write(addr++, adminPassword[j]);
+  }
+  for (int j = 0; j < DEVICE_NAME_BUF_LEN; j++) {
+    EEPROM.write(addr++, deviceName[j]);
+  }
+  EEPROM.commit();
+}
+
+void setLabel(int8_t n, const char *text) {
+  if (n < 1 || n > 6) return;
+  strncpy(antennaLabels[n - 1], text, LABEL_BUF_LEN - 1);
+  antennaLabels[n - 1][LABEL_BUF_LEN - 1] = '\0';
+  saveDeviceConfig();
+}
+
+void setActive(int8_t n, bool active) {
+  if (n < 1 || n > 6) return;
+  antennaActive[n - 1] = active;
+  saveDeviceConfig();
+}
+
+void setAdminPassword(const char *newPassword) {
+  strncpy(adminPassword, newPassword, PASSWORD_BUF_LEN - 1);
+  adminPassword[PASSWORD_BUF_LEN - 1] = '\0';
+  saveDeviceConfig();
+}
+
+void setDeviceName(const char *text) {
+  strncpy(deviceName, text, DEVICE_NAME_BUF_LEN - 1);
+  deviceName[DEVICE_NAME_BUF_LEN - 1] = '\0';
+  saveDeviceConfig();
+}
+
+// Builds "LABELS <l1>|<l2>|<l3>|<l4>|<l5>|<l6>".
+void buildLabelsMessage(char *out, size_t outLen) {
+  strncpy(out, "LABELS ", outLen);
+  out[outLen - 1] = '\0';
+  size_t pos = strlen(out);
+
+  for (int i = 0; i < 6; i++) {
+    size_t labLen = strlen(antennaLabels[i]);
+    if (pos + labLen + 2 > outLen) break;  // +1 possible '|', +1 NUL
+    memcpy(out + pos, antennaLabels[i], labLen);
+    pos += labLen;
+    if (i < 5) out[pos++] = '|';
+    out[pos] = '\0';
+  }
+}
+
+void sendLabelsTo(int i) {
+  char msg[160];
+  buildLabelsMessage(msg, sizeof(msg));
+  sendTo(i, msg);
+}
+
+void broadcastLabels() {
+  char msg[160];
+  buildLabelsMessage(msg, sizeof(msg));
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (slotUsed[i]) sendTo(i, msg);
+  }
+}
+
+// Builds "ACTIVE <a1>|<a2>|<a3>|<a4>|<a5>|<a6>", each ai a "0" or "1".
+void buildActiveMessage(char *out, size_t outLen) {
+  strncpy(out, "ACTIVE ", outLen);
+  out[outLen - 1] = '\0';
+  size_t pos = strlen(out);
+
+  for (int i = 0; i < 6; i++) {
+    if (pos + 3 > outLen) break;  // 1 digit + possible '|' + NUL
+    out[pos++] = antennaActive[i] ? '1' : '0';
+    if (i < 5) out[pos++] = '|';
+    out[pos] = '\0';
+  }
+}
+
+void sendActiveTo(int i) {
+  char msg[32];
+  buildActiveMessage(msg, sizeof(msg));
+  sendTo(i, msg);
+}
+
+void broadcastActive() {
+  char msg[32];
+  buildActiveMessage(msg, sizeof(msg));
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (slotUsed[i]) sendTo(i, msg);
+  }
+}
+
+void sendNameTo(int i) {
+  char msg[8 + DEVICE_NAME_BUF_LEN];
+  snprintf(msg, sizeof(msg), "NAME %s", deviceName);
+  sendTo(i, msg);
+}
+
+void broadcastName() {
+  char msg[8 + DEVICE_NAME_BUF_LEN];
+  snprintf(msg, sizeof(msg), "NAME %s", deviceName);
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    if (slotUsed[i]) sendTo(i, msg);
+  }
+}
+
+// deviceSerial is derived from MAC_ADDR at boot and never changes at
+// runtime, so unlike labels/active/name there is no SETSERIAL and no
+// broadcast -- just a query, pushed once on connect and answered on
+// request, so a client that reached this device by manually-added IP
+// (not discovery) still learns its serial.
+void sendSerialTo(int i) {
+  char msg[8 + sizeof(deviceSerial)];
+  snprintf(msg, sizeof(msg), "SERIAL %s", deviceSerial);
+  sendTo(i, msg);
+}
+
+// FIRMWARE_VERSION is a compile-time constant, so like serial there is no
+// SETVERSION and no broadcast -- just a query, pushed once on connect and
+// answered on request, so a client that reached this device by
+// manually-added IP (not discovery) still learns its firmware version.
+void sendVersionTo(int i) {
+  char msg[8 + sizeof(FIRMWARE_VERSION)];
+  snprintf(msg, sizeof(msg), "VERSION %s", FIRMWARE_VERSION);
+  sendTo(i, msg);
+}
+
+// ============================================================================
+// UDP discovery responder
+// ============================================================================
+
+void serviceDiscovery() {
+  int packetSize = discoveryUdp.parsePacket();
+  if (packetSize <= 0) return;
+
+  char buf[32];
+  int len = discoveryUdp.read(buf, sizeof(buf) - 1);
+  if (len <= 0) return;
+  buf[len] = '\0';
+
+  // Ignore anything that isn't our exact discovery request, so this socket
+  // doesn't respond to arbitrary UDP traffic on the port.
+  if (strcmp(buf, DISCOVERY_MAGIC) != 0) return;
+
+  char reply[16 + DEVICE_NAME_BUF_LEN + sizeof(deviceSerial) + sizeof(FIRMWARE_VERSION) + 8];
+  snprintf(reply, sizeof(reply), "ANTSWITCH %s|%s|%s|%d",
+           deviceName, deviceSerial, FIRMWARE_VERSION, TCP_PORT);
+
+  discoveryUdp.beginPacket(discoveryUdp.remoteIP(), discoveryUdp.remotePort());
+  discoveryUdp.write(reply);
+  discoveryUdp.endPacket();
 }
 
 // ============================================================================
