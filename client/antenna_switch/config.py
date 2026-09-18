@@ -13,12 +13,19 @@ from typing import Optional
 APP_NAME = "AntennaSwitch"
 
 DEFAULT_CONFIG = {
-    # Saved/discovered devices. Each entry: {"ip", "port", "name", "serial",
-    # "firmware"}. "serial" (derived from the device's MAC) is how a
-    # rediscovered device is recognized even if DHCP gave it a new IP.
+    # Saved/discovered devices. Each entry: {"transport", "ip", "port",
+    # "port_path", "name", "serial", "firmware"}. "transport" is "tcp" or
+    # "serial" ("tcp" for every entry saved before serial support existed).
+    # "serial" (derived from the device's MAC) is how a rediscovered tcp
+    # device is recognized even if DHCP gave it a new IP, and is the *only*
+    # identity a serial device has -- "port_path" is just the last-known OS
+    # path, informational, since serial re-resolves the current path fresh
+    # every scan (unlike an IP, a COM/tty path isn't a stable identity).
     "devices": [],
     # Preselected in the device browser on startup, purely a convenience.
-    "last_device": {"ip": "", "port": 5000},
+    # {"transport", "ip", "port", "serial"} -- fields irrelevant to the
+    # stored transport are blank.
+    "last_device": {"transport": "tcp", "ip": "", "port": 5000, "serial": ""},
     # Global hotkeys are a local, per-machine preference (unlike labels and
     # active flags, which live on the device), so they're stored here.
     "hotkeys": {
@@ -52,15 +59,38 @@ DEFAULT_CONFIG = {
 def _normalize_device(raw: dict) -> Optional[dict]:
     """Validates/coerces a device dict loaded from disk. Returns None if it
     isn't usable (e.g. hand-edited config.json missing required fields)."""
-    if not isinstance(raw, dict) or "ip" not in raw:
+    if not isinstance(raw, dict):
+        return None
+    transport = raw.get("transport") if raw.get("transport") in ("tcp", "serial") else "tcp"
+
+    if transport == "serial":
+        serial_no = str(raw.get("serial", ""))
+        if not serial_no:
+            # A serial device with no known serial number has no identity
+            # at all -- there's nothing to reconnect it by, so it isn't
+            # usable as a saved entry.
+            return None
+        return {
+            "transport": "serial",
+            "ip": "",
+            "port": 0,
+            "port_path": str(raw.get("port_path", "")),
+            "name": str(raw.get("name", "")),
+            "serial": serial_no,
+            "firmware": str(raw.get("firmware", "")),
+        }
+
+    if "ip" not in raw:
         return None
     try:
         port = int(raw.get("port", 5000))
     except (TypeError, ValueError):
         return None
     return {
+        "transport": "tcp",
         "ip": str(raw["ip"]),
         "port": port,
+        "port_path": "",
         "name": str(raw.get("name", "")),
         "serial": str(raw.get("serial", "")),
         "firmware": str(raw.get("firmware", "")),
@@ -122,17 +152,35 @@ class ConfigManager:
                 migrated = _normalize_device(loaded)
                 if migrated:
                     config["devices"] = [migrated]
-                    config["last_device"] = {"ip": migrated["ip"], "port": migrated["port"]}
+                    config["last_device"] = {
+                        "transport": "tcp",
+                        "ip": migrated["ip"],
+                        "port": migrated["port"],
+                        "serial": "",
+                    }
 
             loaded_last = loaded.get("last_device")
-            if isinstance(loaded_last, dict) and loaded_last.get("ip"):
-                try:
+            if isinstance(loaded_last, dict):
+                transport = (
+                    loaded_last.get("transport") if loaded_last.get("transport") in ("tcp", "serial") else "tcp"
+                )
+                if transport == "serial" and loaded_last.get("serial"):
                     config["last_device"] = {
-                        "ip": str(loaded_last["ip"]),
-                        "port": int(loaded_last.get("port", 5000)),
+                        "transport": "serial",
+                        "ip": "",
+                        "port": 0,
+                        "serial": str(loaded_last["serial"]),
                     }
-                except (TypeError, ValueError):
-                    pass
+                elif transport == "tcp" and loaded_last.get("ip"):
+                    try:
+                        config["last_device"] = {
+                            "transport": "tcp",
+                            "ip": str(loaded_last["ip"]),
+                            "port": int(loaded_last.get("port", 5000)),
+                            "serial": "",
+                        }
+                    except (TypeError, ValueError):
+                        pass
 
             loaded_hotkeys = loaded.get("hotkeys")
             if isinstance(loaded_hotkeys, dict):
@@ -190,12 +238,18 @@ class ConfigManager:
     def upsert_device(
         self, ip: str, port: int, name: str = "", serial: str = "", firmware: str = ""
     ) -> None:
-        """Adds a device, or updates an existing entry matched by serial (so
-        a rediscovered device is recognized even after a DHCP IP change) or
-        by (ip, port). Blank fields never overwrite previously known ones.
+        """Adds a network (tcp) device, or updates an existing tcp entry
+        matched by serial (so a rediscovered device is recognized even
+        after a DHCP IP change) or by (ip, port). Blank fields never
+        overwrite previously known ones. Only ever matches "tcp" entries --
+        a serial entry with a coincidentally-equal serial (the same
+        physical device reached both ways) is left alone; see
+        upsert_serial_device for its counterpart.
         """
         devices = self._config["devices"]
         for d in devices:
+            if d.get("transport", "tcp") == "serial":
+                continue
             matches_serial = bool(serial) and d.get("serial") == serial
             matches_ip_port = d["ip"] == ip and int(d["port"]) == port
             if matches_serial or matches_ip_port:
@@ -210,25 +264,104 @@ class ConfigManager:
                 self.save()
                 return
         devices.append(
-            {"ip": ip, "port": int(port), "name": name, "serial": serial, "firmware": firmware}
+            {
+                "transport": "tcp",
+                "ip": ip,
+                "port": int(port),
+                "port_path": "",
+                "name": name,
+                "serial": serial,
+                "firmware": firmware,
+            }
         )
         self.save()
 
     def remove_device(self, ip: str, port: int) -> None:
         self._config["devices"] = [
-            d for d in self._config["devices"] if not (d["ip"] == ip and int(d["port"]) == port)
+            d
+            for d in self._config["devices"]
+            if not (d.get("transport", "tcp") == "tcp" and d["ip"] == ip and int(d["port"]) == port)
         ]
         self.save()
 
-    def get_last_device(self) -> Optional[tuple[str, int]]:
-        last = self._config.get("last_device") or {}
-        ip = last.get("ip")
-        if not ip:
-            return None
-        return (ip, int(last.get("port", 5000)))
+    def upsert_serial_device(
+        self, serial: str, port_path: str, name: str = "", firmware: str = ""
+    ) -> None:
+        """Adds a USB serial device, or updates an existing serial entry
+        matched by serial number (its only identity -- port_path is
+        re-resolved fresh every scan, not stable). Blank fields never
+        overwrite previously known ones. `serial` must be non-empty: a
+        serial device that hasn't answered a handshake yet has no identity
+        to save it under.
+        """
+        if not serial:
+            return
+        devices = self._config["devices"]
+        for d in devices:
+            if d.get("transport", "tcp") != "serial":
+                continue
+            if d.get("serial") == serial:
+                d["port_path"] = port_path
+                if name:
+                    d["name"] = name
+                if firmware:
+                    d["firmware"] = firmware
+                self.save()
+                return
+        devices.append(
+            {
+                "transport": "serial",
+                "ip": "",
+                "port": 0,
+                "port_path": port_path,
+                "name": name,
+                "serial": serial,
+                "firmware": firmware,
+            }
+        )
+        self.save()
 
-    def set_last_device(self, ip: str, port: int) -> None:
-        self._config["last_device"] = {"ip": ip, "port": int(port)}
+    def remove_serial_device(self, serial: str) -> None:
+        self._config["devices"] = [
+            d
+            for d in self._config["devices"]
+            if not (d.get("transport", "tcp") == "serial" and d.get("serial") == serial)
+        ]
+        self.save()
+
+    def get_last_device(self) -> Optional[dict]:
+        """Returns {"transport", "ip", "port", "serial"} for the device to
+        preselect on startup, or None if there isn't one."""
+        last = self._config.get("last_device") or {}
+        transport = last.get("transport") if last.get("transport") in ("tcp", "serial") else "tcp"
+        if transport == "serial":
+            if not last.get("serial"):
+                return None
+            return {"transport": "serial", "ip": "", "port": 0, "serial": str(last["serial"])}
+        if not last.get("ip"):
+            return None
+        return {
+            "transport": "tcp",
+            "ip": str(last["ip"]),
+            "port": int(last.get("port", 5000)),
+            "serial": "",
+        }
+
+    def set_last_device(self, device: dict) -> None:
+        if device.get("transport") == "serial":
+            self._config["last_device"] = {
+                "transport": "serial",
+                "ip": "",
+                "port": 0,
+                "serial": device.get("serial", ""),
+            }
+        else:
+            self._config["last_device"] = {
+                "transport": "tcp",
+                "ip": device["ip"],
+                "port": int(device["port"]),
+                "serial": "",
+            }
         self.save()
 
     # --- Hotkeys ----------------------------------------------------------------
@@ -267,6 +400,10 @@ class ConfigManager:
     @staticmethod
     def device_key(ip: str, port: int) -> str:
         return f"{ip}:{port}"
+
+    @staticmethod
+    def serial_device_key(serial: str) -> str:
+        return f"serial:{serial}"
 
     def get_antenna_bands(self, device_key: str) -> dict[int, dict]:
         """Returns {n: {"band": str, "priority": int}} for antennas 1-6.

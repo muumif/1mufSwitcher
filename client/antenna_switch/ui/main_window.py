@@ -14,7 +14,9 @@ from ..band_switch import BandSwitchController
 from ..hotkeys import GlobalHotkeyManager
 from ..network import DEFAULT_LABEL, NetworkClient
 from ..omnirig import OmniRigClient
+from ..serial_client import SerialClient
 from .dialogs import AdminLoginDialog, ChangePasswordDialog
+from .serial_log_window import SerialLogWindow
 from .settings_window import SettingsWindow
 
 if TYPE_CHECKING:
@@ -28,23 +30,35 @@ class MainWindow(ctk.CTkToplevel):
     again rather than quitting the app.
     """
 
-    def __init__(self, browser: "DeviceBrowserWindow", ip: str, port: int, name: str = "") -> None:
+    def __init__(self, browser: "DeviceBrowserWindow", device: dict) -> None:
         super().__init__(browser)
         self.geometry("300x420")
         self.minsize(260, 380)
 
         self.browser = browser
         self.config = browser.config  # shared instance: one config.json for the whole app
-        self.ip = ip
-        self.port = port
-        self.device_key = self.config.device_key(ip, port)
-        self.device_name: Optional[str] = name or None
-        self.device_serial: Optional[str] = None
+        self.transport = device.get("transport", "tcp")
+        self.device_serial: Optional[str] = device.get("serial") or None
         self.device_firmware: Optional[str] = None
-        self.title(self._window_title())
+        self.device_name: Optional[str] = device.get("name") or None
 
         self.ui_queue: "queue.Queue[dict]" = queue.Queue()
-        self.network = NetworkClient(self.ip, self.port, self.ui_queue)
+        self._serial_log_window: Optional[SerialLogWindow] = None
+
+        if self.transport == "serial":
+            self.ip = ""
+            self.port = 0
+            self.port_path = device["port_path"]
+            self.device_key = self.config.serial_device_key(self.device_serial or "")
+            self.network = SerialClient(self.port_path, self.ui_queue)
+        else:
+            self.ip = device["ip"]
+            self.port = int(device["port"])
+            self.port_path = ""
+            self.device_key = self.config.device_key(self.ip, self.port)
+            self.network = NetworkClient(self.ip, self.port, self.ui_queue)
+
+        self.title(self._window_title())
 
         self.current_state: Optional[int] = None
         self.labels: dict[int, str] = {n: DEFAULT_LABEL.format(n) for n in range(1, 7)}
@@ -82,23 +96,35 @@ class MainWindow(ctk.CTkToplevel):
         self._after_id = self.after(75, self._poll_queue)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def _address_text(self) -> str:
+        return self.port_path if self.transport == "serial" else f"{self.ip}:{self.port}"
+
     def _window_title(self) -> str:
         if self.device_name:
-            return f"{self.device_name} ({self.ip})"
-        return f"{self.ip}:{self.port}"
+            return f"{self.device_name} ({self._address_text()})"
+        return self._address_text()
 
     def _sync_device_identity(self) -> None:
         # Pushes whatever's currently known (name/serial/firmware may still
-        # be None if their message hasn't arrived yet); upsert_device never
-        # blanks out a field on an empty value, so partial info here never
-        # clobbers a fuller record from an earlier sync or from discovery.
-        self.browser.device_saved(
-            self.ip,
-            self.port,
-            name=self.device_name or "",
-            serial=self.device_serial or "",
-            firmware=self.device_firmware or "",
-        )
+        # be None if their message hasn't arrived yet); upsert_device/
+        # upsert_serial_device never blank out a field on an empty value, so
+        # partial info here never clobbers a fuller record from an earlier
+        # sync or from discovery.
+        if self.transport == "serial":
+            self.browser.device_saved_serial(
+                self.port_path,
+                name=self.device_name or "",
+                serial=self.device_serial or "",
+                firmware=self.device_firmware or "",
+            )
+        else:
+            self.browser.device_saved(
+                self.ip,
+                self.port,
+                name=self.device_name or "",
+                serial=self.device_serial or "",
+                firmware=self.device_firmware or "",
+            )
 
     # --- UI construction -----------------------------------------------------
 
@@ -110,6 +136,9 @@ class MainWindow(ctk.CTkToplevel):
         app_menu.add_separator()
         app_menu.add_command(label="Admin Login...", command=self._open_admin_login)
         app_menu.add_command(label="Change Admin Password...", command=self._open_change_password)
+        if self.transport == "serial":
+            app_menu.add_separator()
+            app_menu.add_command(label="Serial Log...", command=self._open_serial_log)
         app_menu.add_separator()
         app_menu.add_command(label="Back to Devices...", command=self._on_close)
         app_menu.add_checkbutton(
@@ -224,6 +253,12 @@ class MainWindow(ctk.CTkToplevel):
     def send_active_edit(self, n: int, active: bool) -> None:
         self.network.send_command(f"SETACTIVE {n} {1 if active else 0}\n")
 
+    def send_name_edit(self, text: str) -> None:
+        # Same no-optimistic-update pattern as labels: the window title and
+        # this client's saved-device entry only update once the device
+        # echoes the change back via a NAME broadcast (see _handle_message).
+        self.network.send_command(f"SETNAME {text}\n")
+
     def _open_settings(self) -> None:
         if self._settings_window is not None:
             self._settings_window.focus()
@@ -235,6 +270,15 @@ class MainWindow(ctk.CTkToplevel):
             self._auth_dialog.focus()
             return
         AdminLoginDialog(self)
+
+    def _open_serial_log(self) -> None:
+        if self._serial_log_window is not None:
+            self._serial_log_window.focus()
+            return
+        self._serial_log_window = SerialLogWindow(self, on_close=self._on_serial_log_closed)
+
+    def _on_serial_log_closed(self) -> None:
+        self._serial_log_window = None
 
     def _open_change_password(self) -> None:
         if not self.admin_authenticated:
@@ -299,6 +343,7 @@ class MainWindow(ctk.CTkToplevel):
                 self._auth_dialog.handle_result(msg["success"], msg["message"])
             if msg["success"] and self._settings_window is not None:
                 self._settings_window.refresh_antenna_tab()
+                self._settings_window.refresh_device_tab()
         elif msg_type == "pwchange":
             if self._pwchange_dialog is not None:
                 self._pwchange_dialog.handle_result(True, "Password changed")
@@ -323,6 +368,9 @@ class MainWindow(ctk.CTkToplevel):
                 self._settings_window.refresh_omnirig_status()
             if n is not None:
                 self.network.send_command(f"SET {n}\n")
+        elif msg_type == "debug_log":
+            if self._serial_log_window is not None:
+                self._serial_log_window.append_line(msg["line"])
 
     def _connected_status_text(self) -> str:
         # The IP is still visible in the window title; the status line
@@ -333,7 +381,7 @@ class MainWindow(ctk.CTkToplevel):
         return "Connected"
 
     def _handle_status(self, value: str) -> None:
-        addr = f"{self.ip}:{self.port}"
+        addr = self._address_text()
         self._connected = value == "connected"
         if value == "connected":
             self.status_label.configure(

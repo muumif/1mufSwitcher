@@ -1,10 +1,12 @@
 """Unified Settings window opened from a connected MainWindow: Antenna
-labels/active flags, per-antenna band assignments, hotkeys, and OmniRig
-rig-control integration, each as a tab of one CTkTabview.
+labels/active flags, the device's own name, per-antenna band assignments,
+hotkeys, and OmniRig rig-control integration, each as a tab of one
+CTkTabview.
 
-Antenna is device state (round-trips SETLABEL/SETACTIVE and requires
-admin auth, like the dialog it replaced); Bands, Hotkeys, and OmniRig are
-all local-only client config and don't require admin login.
+Antenna and Device are device state (round-trip SETLABEL/SETACTIVE/
+SETNAME and require admin auth, like the dialog Antenna replaced); Bands,
+Hotkeys, and OmniRig are all local-only client config and don't require
+admin login.
 """
 
 from __future__ import annotations
@@ -39,12 +41,16 @@ class SettingsWindow(ctk.CTkToplevel):
         tabview.pack(fill="both", expand=True, padx=12, pady=12)
 
         antenna_tab = tabview.add("Antenna")
+        device_tab = tabview.add("Device")
         bands_tab = tabview.add("Bands")
         hotkeys_tab = tabview.add("Hotkeys")
         omnirig_tab = tabview.add("OmniRig")
 
         self._antenna_pane = _AntennaTab(antenna_tab, master)
         self._antenna_pane.pack(fill="both", expand=True)
+
+        self._device_pane = _DeviceTab(device_tab, master)
+        self._device_pane.pack(fill="both", expand=True)
 
         self._bands_pane = _BandsTab(bands_tab, master)
         self._bands_pane.pack(fill="both", expand=True)
@@ -59,6 +65,9 @@ class SettingsWindow(ctk.CTkToplevel):
 
     def refresh_antenna_tab(self) -> None:
         self._antenna_pane.refresh()
+
+    def refresh_device_tab(self) -> None:
+        self._device_pane.refresh()
 
     def refresh_antenna_labels(self) -> None:
         # Antenna names can change (device echoes back a new LABELS
@@ -151,6 +160,90 @@ class _AntennaTab(ctk.CTkFrame):
             active = self._active_vars[n].get()
             if active != self._master_window.active.get(n, True):
                 self._master_window.send_active_edit(n, active)
+
+
+class _DeviceTab(ctk.CTkFrame):
+    """Admin-gated editor for the device's own name -- device state, sent
+    via SETNAME and persisted on-device, same as Antenna's labels.
+
+    Renaming a device from the device browser's Edit dialog only ever
+    changes this client's local saved-device list (see AddEditDeviceDialog
+    in browser.py); it never reaches the device, so a second client
+    connecting fresh -- or this same client after a config reset -- still
+    sees whatever name was last actually saved on the device. This tab is
+    the only place that does, via SETNAME, so the new name broadcasts to
+    every currently-connected client and persists for the next one too.
+    """
+
+    def __init__(self, parent: ctk.CTkBaseClass, master: "MainWindow") -> None:
+        super().__init__(parent, fg_color="transparent")
+        self._master_window = master
+        self._name_entry: Optional[ctk.CTkEntry] = None
+        self._gate_frame: Optional[ctk.CTkFrame] = None
+        self._form_frame: Optional[ctk.CTkFrame] = None
+        self._status_label: Optional[ctk.CTkLabel] = None
+        self.refresh()
+
+    def refresh(self) -> None:
+        for child in self.winfo_children():
+            child.destroy()
+        self._name_entry = None
+        self._gate_frame = None
+        self._form_frame = None
+        self._status_label = None
+
+        if not self._master_window.admin_authenticated:
+            self._build_gate()
+        else:
+            self._build_form()
+
+    def _build_gate(self) -> None:
+        self._gate_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self._gate_frame.pack(fill="both", expand=True)
+        ctk.CTkLabel(
+            self._gate_frame,
+            text="Log in as admin to rename the device.",
+            justify="center",
+        ).pack(pady=(40, 12))
+        ctk.CTkButton(
+            self._gate_frame, text="Admin Login...", command=self._master_window._open_admin_login
+        ).pack()
+
+    def _build_form(self) -> None:
+        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame.pack(side="bottom", pady=12)
+        ctk.CTkButton(btn_frame, text="Save", width=90, command=self._on_save).pack()
+
+        self._status_label = ctk.CTkLabel(self, text="", text_color=("gray30", "gray70"))
+        self._status_label.pack(side="bottom", pady=(0, 4))
+
+        self._form_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self._form_frame.pack(fill="both", expand=True, pady=(8, 0))
+
+        ctk.CTkLabel(
+            self._form_frame,
+            text="Renames the device itself, so every client sees\n"
+            "the new name -- not just this one's saved list.",
+            justify="center",
+            text_color=("gray30", "gray70"),
+        ).pack(pady=(0, 16))
+
+        ctk.CTkLabel(self._form_frame, text="Device name", anchor="w").pack(fill="x")
+        self._name_entry = ctk.CTkEntry(self._form_frame)
+        self._name_entry.insert(0, self._master_window.device_name or "")
+        self._name_entry.pack(fill="x", pady=(2, 0))
+
+    def _on_save(self) -> None:
+        if self._name_entry is None:
+            return
+        text = self._name_entry.get().strip()
+        if not text:
+            self._status_label.configure(text="Name cannot be blank", text_color="#e05555")
+            return
+        if text == (self._master_window.device_name or ""):
+            return
+        self._master_window.send_name_edit(text)
+        self._status_label.configure(text="Saved", text_color=("gray30", "gray70"))
 
 
 class _BandsTab(ctk.CTkFrame):

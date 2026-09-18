@@ -33,15 +33,23 @@ static const IPAddress SUBNET_MASK(255, 255, 255, 0);
 
 // --- W5500 SPI / control pins ---
 #define W5500_CS_PIN   17
-#define W5500_RST_PIN  20
+#define W5500_RST_PIN  21
 #define SPI_SCLK_PIN   18
 #define SPI_MISO_PIN   16
 #define SPI_MOSI_PIN   19
-// GP21 (INT) is intentionally unused by this firmware; may be left unconnected.
+// GP20 (the W5500's INT pin, previously used for RST) is intentionally
+// unused by this firmware; may be left unconnected.
 
 // --- Relays ---
 // IN1..IN6 on the relay board, active-LOW (LOW = relay energized/ON).
-static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
+// RELAY_PINS[n-1] is the GPIO energized for antenna n. Reversed from the
+// GP2..GP7 physical order (rather than {2,3,4,5,6,7}) because the relay
+// board <-> AT-16-2 harness is connected flipped end-to-end on this unit:
+// antenna 1 is wired to the AT-16 port that channel 6's relay actually
+// drives, and vice versa (2<->5, 3<->4 likewise). This corrects for that
+// in software instead of re-wiring the harness -- if the harness is ever
+// corrected physically, revert this back to {2, 3, 4, 5, 6, 7}.
+static const uint8_t RELAY_PINS[6] = {7, 6, 5, 4, 3, 2};
 #define BREAK_BEFORE_MAKE_MS 50
 
 // Antenna selected automatically on every boot/reset. There is no "all off"
@@ -54,7 +62,14 @@ static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
 // leaving 6 sockets available for connected TCP clients.
 #define MAX_CLIENTS 6
 #define CMD_BUF_LEN 48
-#define CMD_QUEUE_LEN 8   // >= MAX_CLIENTS so one full read-pass can't overflow it
+#define CMD_QUEUE_LEN 9   // >= MAX_CLIENTS + 1 (TCP clients + the Serial
+                          // pseudo-client) so one full read-pass can't
+                          // overflow it
+
+// Sentinel "reply to" identity for the USB serial connection, which isn't
+// one of the MAX_CLIENTS TCP slots (there's no EthernetClient for it) but
+// still needs a clientIdx that sendTo()/isAuthed() can route on.
+#define SERIAL_CLIENT_IDX -1
 
 // --- Device identity & UDP discovery ---
 // Lets a client on the same subnet find this device's IP without the user
@@ -72,7 +87,7 @@ static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
 // TCP protocol (VERSION) and UDP discovery. Not tied to EEPROM_MAGIC_BYTE,
 // which is a separate, narrower concern (only the on-flash config layout).
 // See CLAUDE.md for the versioning policy.
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.2.0"
 #define MAX_DEVICE_NAME_LEN 24
 #define DEVICE_NAME_BUF_LEN (MAX_DEVICE_NAME_LEN + 1)
 #define DEFAULT_DEVICE_NAME "Antenna Switch"
@@ -115,8 +130,29 @@ static const uint8_t RELAY_PINS[6] = {2, 3, 4, 5, 6, 7};
 // ============================================================================
 
 #if DEBUG_SERIAL
-  #define DBG(x) Serial.print(x)
-  #define DBGLN(x) Serial.println(x)
+// Serial now also carries the command protocol (see serviceSerial()), so
+// every debug line is prefixed "# " -- never plain text -- so a client
+// reading Serial can always tell debug output from a protocol reply/
+// broadcast, no matter which is enabled. Tracked with a "start of line"
+// flag rather than prefixing every DBG() call, so a multi-part sequence
+// like DBG("a"); DBG("b"); DBGLN("c"); still emits exactly one "# " at the
+// front of the assembled line instead of one per call.
+//
+// Plain macros rather than a template helper function: the Arduino
+// build's automatic prototype generation (ctags-based) doesn't handle
+// function templates in a .ino file correctly and produces a broken
+// forward declaration ("'T' does not name a type"), so this avoids
+// introducing any new function for it to (mis)detect.
+static bool debugAtLineStart = true;
+#define DBG(x) do { \
+    if (debugAtLineStart) { Serial.print("# "); debugAtLineStart = false; } \
+    Serial.print(x); \
+  } while (0)
+#define DBGLN(x) do { \
+    if (debugAtLineStart) { Serial.print("# "); debugAtLineStart = false; } \
+    Serial.println(x); \
+    debugAtLineStart = true; \
+  } while (0)
 #else
   #define DBG(x)
   #define DBGLN(x)
@@ -168,10 +204,19 @@ char deviceName[DEVICE_NAME_BUF_LEN];
 // Derived from MAC_ADDR at boot (not persisted -- it's not user data, and
 // recomputing it is free), formatted like "EF-10-32".
 char deviceSerial[9];
-// Authentication is per-TCP-connection, not persisted: a client must send
-// AUTH again after every (re)connect before SETLABEL/SETACTIVE/SETPASSWORD
-// will be accepted from it.
+// Authentication is per-connection, not persisted: a client must send AUTH
+// again after every (re)connect before SETLABEL/SETACTIVE/SETPASSWORD will
+// be accepted from it. This applies identically to the USB serial
+// pseudo-client (serialAuthed) -- it does not share auth state with, or
+// affect, any TCP client's clientAuthed[] entry.
 bool clientAuthed[MAX_CLIENTS];
+
+// USB serial pseudo-client: mirrors one TCP slot's worth of state, but
+// isn't part of clients[]/clientBufs[]/clientAuthed[] since there's no
+// EthernetClient for it -- see SERIAL_CLIENT_IDX and serviceSerial().
+ClientBuffer serialBuf;
+bool serialAuthed = false;
+bool serialConnected = false;  // tracks Serial's DTR-based connect/disconnect edge
 
 unsigned long lastLinkCheck = 0;
 unsigned long lastForceReinit = 0;
@@ -186,10 +231,12 @@ int findFreeSlot();
 void freeSlot(int i);
 void handleAccept();
 void serviceClients();
-void handleIncomingByte(int i, char c);
+void serviceSerial();
+void handleIncomingByte(ClientBuffer &buf, int8_t clientIdx, char c);
 void parseAndEnqueue(int clientIdx, char *line);
 bool enqueue(const QueuedCommand &cmd);
 QueuedCommand dequeue();
+bool isAuthed(int8_t idx);
 void executeCommand(const QueuedCommand &cmd);
 void doSwitch(int8_t n);
 void sendTo(int i, const char *msg);
@@ -230,14 +277,14 @@ void setup() {
   snprintf(deviceSerial, sizeof(deviceSerial), "%02X-%02X-%02X",
            MAC_ADDR[3], MAC_ADDR[4], MAC_ADDR[5]);
 
-#if DEBUG_SERIAL
+  // Serial is always the USB command channel now (see serviceSerial()),
+  // independent of DEBUG_SERIAL, so it must be initialized unconditionally.
   Serial.begin(115200);
   unsigned long serialWaitStart = millis();
   while (!Serial && millis() - serialWaitStart < 2000) {
     // brief, bounded wait for USB CDC enumeration; never blocks forever
   }
   DBGLN("Antenna Switch Controller booting...");
-#endif
 
   // Select the default antenna before the network comes up, so no client can
   // ever observe the boot-only currentState==0 sentinel. currentState is
@@ -273,6 +320,10 @@ void setup() {
     clientBufs[i].overflowed = false;
     clientAuthed[i] = false;
   }
+  serialBuf.len = 0;
+  serialBuf.overflowed = false;
+  serialAuthed = false;
+  serialConnected = false;
 
   DBG("Ready. Listening on ");
   DBG(LOCAL_IP);
@@ -317,6 +368,7 @@ void initEthernet() {
 void loop() {
   handleAccept();
   serviceClients();
+  serviceSerial();
   serviceDiscovery();
 
   if (qCount > 0) {
@@ -398,20 +450,61 @@ void serviceClients() {
 
     while (clients[i].available()) {
       char c = (char)clients[i].read();
-      handleIncomingByte(i, c);
+      handleIncomingByte(clientBufs[i], i, c);
     }
   }
 }
 
-void handleIncomingByte(int i, char c) {
-  ClientBuffer &buf = clientBufs[i];
+// USB serial pseudo-client. Tracks Serial's DTR-based connect/disconnect
+// edge the same way handleAccept()/freeSlot() track a TCP client's
+// connect/disconnect, so a client opening/closing the serial port gets the
+// same fresh-connect banner and auth reset a new TCP connection gets.
+void serviceSerial() {
+  bool nowConnected = (bool)Serial;
+  bool justConnected = nowConnected && !serialConnected;
+  bool justDisconnected = !nowConnected && serialConnected;
+  // Updated before the banner sends below -- sendTo()/sendStateTo()/etc.
+  // all check the serialConnected global themselves, so it must already
+  // reflect the new state before they're called, or every one of them
+  // silently no-ops on the very connect edge that's supposed to trigger
+  // them (this was a real bug: DBGLN isn't gated by serialConnected so it
+  // printed fine, but the six sendXTo() banner calls right after it did
+  // nothing until the next edge).
+  serialConnected = nowConnected;
 
+  if (justConnected) {
+    serialBuf.len = 0;
+    serialBuf.overflowed = false;
+    serialAuthed = false;
+    DBGLN("Serial client connected");
+    sendStateTo(SERIAL_CLIENT_IDX);
+    sendLabelsTo(SERIAL_CLIENT_IDX);
+    sendActiveTo(SERIAL_CLIENT_IDX);
+    sendNameTo(SERIAL_CLIENT_IDX);
+    sendSerialTo(SERIAL_CLIENT_IDX);
+    sendVersionTo(SERIAL_CLIENT_IDX);
+  } else if (justDisconnected) {
+    DBGLN("Serial client disconnected");
+    serialAuthed = false;
+    serialBuf.len = 0;
+    serialBuf.overflowed = false;
+  }
+
+  if (!serialConnected) return;
+
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    handleIncomingByte(serialBuf, SERIAL_CLIENT_IDX, c);
+  }
+}
+
+void handleIncomingByte(ClientBuffer &buf, int8_t clientIdx, char c) {
   if (c == '\r') return;
 
   if (c == '\n') {
     if (buf.overflowed) {
       QueuedCommand cmd;
-      cmd.clientIdx = i;
+      cmd.clientIdx = clientIdx;
       cmd.type = CMD_ERR;
       strncpy(cmd.errMsg, "line too long", sizeof(cmd.errMsg) - 1);
       cmd.errMsg[sizeof(cmd.errMsg) - 1] = '\0';
@@ -419,7 +512,7 @@ void handleIncomingByte(int i, char c) {
       buf.overflowed = false;
     } else if (buf.len > 0) {
       buf.data[buf.len] = '\0';
-      parseAndEnqueue(i, buf.data);
+      parseAndEnqueue(clientIdx, buf.data);
     }
     buf.len = 0;
     return;
@@ -630,6 +723,12 @@ QueuedCommand dequeue() {
   return cmd;
 }
 
+// Per-connection auth check that works for both a TCP slot index and
+// SERIAL_CLIENT_IDX, since serialAuthed isn't part of clientAuthed[].
+bool isAuthed(int8_t idx) {
+  return idx == SERIAL_CLIENT_IDX ? serialAuthed : clientAuthed[idx];
+}
+
 void executeCommand(const QueuedCommand &cmd) {
   switch (cmd.type) {
     case CMD_SET:
@@ -654,15 +753,17 @@ void executeCommand(const QueuedCommand &cmd) {
       break;
     case CMD_AUTH:
       if (strcmp(cmd.textArg, adminPassword) == 0) {
-        clientAuthed[cmd.clientIdx] = true;
+        if (cmd.clientIdx == SERIAL_CLIENT_IDX) serialAuthed = true;
+        else clientAuthed[cmd.clientIdx] = true;
         sendTo(cmd.clientIdx, "AUTHOK");
       } else {
-        clientAuthed[cmd.clientIdx] = false;
+        if (cmd.clientIdx == SERIAL_CLIENT_IDX) serialAuthed = false;
+        else clientAuthed[cmd.clientIdx] = false;
         sendTo(cmd.clientIdx, "AUTHERR bad password");
       }
       break;
     case CMD_SETLABEL:
-      if (!clientAuthed[cmd.clientIdx]) {
+      if (!isAuthed(cmd.clientIdx)) {
         sendTo(cmd.clientIdx, "ERR not authorized");
         break;
       }
@@ -670,7 +771,7 @@ void executeCommand(const QueuedCommand &cmd) {
       broadcastLabels();
       break;
     case CMD_SETACTIVE:
-      if (!clientAuthed[cmd.clientIdx]) {
+      if (!isAuthed(cmd.clientIdx)) {
         sendTo(cmd.clientIdx, "ERR not authorized");
         break;
       }
@@ -678,7 +779,7 @@ void executeCommand(const QueuedCommand &cmd) {
       broadcastActive();
       break;
     case CMD_SETPASSWORD:
-      if (!clientAuthed[cmd.clientIdx]) {
+      if (!isAuthed(cmd.clientIdx)) {
         sendTo(cmd.clientIdx, "ERR not authorized");
         break;
       }
@@ -689,7 +790,7 @@ void executeCommand(const QueuedCommand &cmd) {
       sendNameTo(cmd.clientIdx);
       break;
     case CMD_SETNAME:
-      if (!clientAuthed[cmd.clientIdx]) {
+      if (!isAuthed(cmd.clientIdx)) {
         sendTo(cmd.clientIdx, "ERR not authorized");
         break;
       }
@@ -740,6 +841,17 @@ void doSwitch(int8_t n) {
 }
 
 void sendTo(int i, const char *msg) {
+  if (i == SERIAL_CLIENT_IDX) {
+    if (!serialConnected) return;
+    // Native USB CDC write: like the TCP clients[i].print() below, this can
+    // block if the host isn't draining fast enough. Accepted as the same
+    // pragmatic risk level the firmware already takes on the TCP side,
+    // rather than adding availableForWrite() bookkeeping for one more
+    // output path.
+    Serial.print(msg);
+    Serial.print("\n");
+    return;
+  }
   if (!slotUsed[i]) return;
   if (!clients[i].connected()) return;
   clients[i].print(msg);
@@ -758,6 +870,7 @@ void broadcastState() {
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (slotUsed[i]) sendTo(i, msg);
   }
+  if (serialConnected) sendTo(SERIAL_CLIENT_IDX, msg);
 }
 
 // ============================================================================
@@ -880,6 +993,7 @@ void broadcastLabels() {
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (slotUsed[i]) sendTo(i, msg);
   }
+  if (serialConnected) sendTo(SERIAL_CLIENT_IDX, msg);
 }
 
 // Builds "ACTIVE <a1>|<a2>|<a3>|<a4>|<a5>|<a6>", each ai a "0" or "1".
@@ -908,6 +1022,7 @@ void broadcastActive() {
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (slotUsed[i]) sendTo(i, msg);
   }
+  if (serialConnected) sendTo(SERIAL_CLIENT_IDX, msg);
 }
 
 void sendNameTo(int i) {
@@ -922,6 +1037,7 @@ void broadcastName() {
   for (int i = 0; i < MAX_CLIENTS; i++) {
     if (slotUsed[i]) sendTo(i, msg);
   }
+  if (serialConnected) sendTo(SERIAL_CLIENT_IDX, msg);
 }
 
 // deviceSerial is derived from MAC_ADDR at boot and never changes at

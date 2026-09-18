@@ -2,14 +2,16 @@
 
 Remote control for an AT-16-2 6-way coax antenna switch. A Raspberry Pi Pico
 with a W5500 Ethernet module switches the AT-16's +12V antenna-select lines
-through an 8-channel opto-isolated relay board, and exposes a small TCP
-protocol so any number of desktop clients can select an antenna and stay in
-sync with each other.
+through an 8-channel opto-isolated relay board, and exposes a small
+line-based protocol — over TCP, and over the Pico's USB serial port — so any
+number of desktop clients can select an antenna and stay in sync with each
+other.
 
 ```
 [Python client] <--TCP:5000--> [Pico + W5500] --relays--> [AT-16-2] --coax--> [antennas]
-       ^
-       '-------------- UDP:5001 discovery (same subnet only) --------------'
+       ^                             |
+       '----- UDP:5001 discovery ----'      (same subnet only)
+[Python client] <---USB serial---> [same Pico, same protocol]
 ```
 
 ## 1. Wiring
@@ -22,8 +24,8 @@ sync with each other.
 | MISO      | GP16 (pin 21)  |                                                    |
 | MOSI      | GP19 (pin 25)  |                                                    |
 | SCS (CS)  | GP17 (pin 22)  | Chip select                                        |
-| RST       | GP20 (pin 26)  | Used by firmware to hard-reset the W5500 on boot/link loss |
-| INT       | GP21 (pin 27) or unconnected | Optional, unused by this firmware      |
+| RST       | GP21 (pin 27)  | Used by firmware to hard-reset the W5500 on boot/link loss |
+| INT       | GP20 (pin 26) or unconnected | Optional, unused by this firmware      |
 | 3.3V      | 3V3 OUT (pin 36) | Use this **or** 5V, not both                     |
 | 5V        | VBUS (pin 40)  | Only if the module has its own onboard 3.3V regulator |
 | GND       | GND (pin 38)   | Either GND pin — they're internally joined         |
@@ -119,15 +121,20 @@ circuit itself still needs a common ground reference to work correctly.
      arduino-cli upload -p <port> --fqbn rp2040:rp2040:rpipico firmware/antenna_switch.ino
      ```
 5. Open a serial monitor at **115200 baud** to see boot/debug output
-   (client connects/disconnects, state changes, link events). Set
-   `#define DEBUG_SERIAL 0` at the top of the sketch to disable it.
+   (client connects/disconnects, state changes, link events) — every debug
+   line is prefixed `"# "`, since this same port also carries the command
+   protocol (see **USB serial protocol** in §5); set `#define DEBUG_SERIAL 0`
+   at the top of the sketch to disable debug output entirely. Only one
+   process can hold the port at a time, so a serial monitor left open here
+   will prevent the antenna switch client from connecting to this device
+   over USB (its TCP/network connection is unaffected).
 
 ## 4. Running the client
 
 Requires Python 3.10+.
 
 ```
-pip install customtkinter pynput
+pip install customtkinter pynput pyserial
 python3 client/antenna_switch_client.py
 ```
 
@@ -173,13 +180,24 @@ The app opens on a device list, not directly on a control screen, since a
 LAN can have more than one switch on it:
 
 - On open (and whenever you click **Refresh**), it broadcasts a discovery
-  request on the local subnet and lists whatever answers — name, IP,
-  serial number, and firmware version — tagged **Local**. Found devices are
-  saved automatically, so they're still listed (without the **Local** tag)
-  even before the next scan finds them again.
-- **+** adds a device manually by IP — needed for anything discovery can't
-  reach: a different VLAN, or a switch reachable only over a VPN like
-  Tailscale (see **Device discovery** below for why). **Edit** and
+  request on the local subnet *and* probes any USB-connected switch, and
+  lists whatever answers — name, IP or serial port, serial number, and
+  firmware version — tagged **Local**. Found devices are saved
+  automatically, so they're still listed (without the **Local** tag) even
+  before the next scan finds them again.
+- The same **Refresh** (and the initial scan on open) also checks every
+  saved network device directly — a raw TCP connect attempt to its IP and
+  port — since broadcast alone can't confirm reachability for a device
+  outside the local subnet. A saved USB switch counts as reachable only if
+  this scan's serial probe found it. Anything that fails its check is
+  tagged **Offline** and greyed out; **Connect >** and double-click are
+  both disabled for it until a later Refresh finds it again.
+- **+** adds a device manually, either by IP (**Network**) or by picking a
+  USB serial port from a dropdown (**USB Serial**) — the IP path is needed
+  for anything discovery can't reach: a different VLAN, or a switch
+  reachable only over a VPN like Tailscale (see **Device discovery** below
+  for why); the serial path is a fallback for when a connected switch isn't
+  auto-detected (see **USB serial protocol** in §5). **Edit** and
   **Delete** manage the selected entry; these only change this client's
   local list, never the device itself.
 - **Connect >** opens the control screen for the selected device (or just
@@ -198,6 +216,13 @@ Once connected, use the **Menu** in the top-left of the control window for:
     before still gets the real names and active ports as soon as it
     connects. **Requires an admin login** (see below) — the tab shows a
     login prompt in place of the form until you're authenticated.
+  - **Device** tab — rename the device itself. This is different from
+    renaming a saved entry from **+ → Edit** in the device browser, which
+    only relabels it in this client's own local list; this tab actually
+    sends the new name to the device, which persists it in flash and
+    broadcasts it to every other connected client, so a client that's
+    never connected before still sees the real name. **Requires an admin
+    login**, same as Antenna.
   - **Bands** tab — assign a band (160m–70cm) and a **Priority** to each
     antenna slot, used by OmniRig auto-switching (see **OmniRig
     integration** below) to pick the right antenna for the rig's current
@@ -265,6 +290,21 @@ different protocol choice would fix. A switch reachable only through a
 routed VLAN or a Tailscale subnet route still works completely normally
 once you **add it manually by IP** (the **+** button) — ordinary unicast
 TCP doesn't have this limitation, only broadcast-based discovery does.
+
+**USB serial auto-detection** works differently, and separately from the
+above: the client enumerates the system's serial ports, filters to ones
+matching the Pico's USB VID/PID, and confirms each match by opening it and
+reading the same connect banner a TCP client gets — no broadcast involved,
+so it isn't affected by any of the VLAN/VPN limitations above. If a switch
+doesn't show up automatically (e.g. it reports a different VID/PID than
+expected — run `python3 -m serial.tools.list_ports -v` with it plugged in
+to check), add it manually via **+ → USB Serial**, which lists every
+detected port rather than only VID/PID matches.
+
+Once connected over USB serial, **Menu → Serial Log...** opens a small
+window streaming the firmware's `DEBUG_SERIAL` output live (see **USB
+serial protocol** in §5) — not shown for a network connection, since that
+output only ever goes to the USB port.
 
 ### Global hotkeys
 
@@ -367,6 +407,11 @@ state — exactly one antenna is always selected. On every boot/reset, the
 firmware automatically selects antenna 1 (`DEFAULT_BOOT_ANTENNA` in the
 config block).
 
+The protocol itself is identical over both transports the firmware
+supports — TCP (below) and USB serial (**USB serial protocol** below) —
+only how a client connects differs. Every table/note in this section
+applies to both unless stated otherwise.
+
 Antenna labels, active flags, the device name, and the admin password all
 live on the device, persisted in flash-backed EEPROM emulation, so any
 client — including one that has never connected to this switch before —
@@ -376,7 +421,10 @@ connects.
 Commands that change device config (`SETLABEL`, `SETACTIVE`,
 `SETNAME`, `SETPASSWORD`) require the connection to have authenticated with
 `AUTH` first; normal antenna switching (`SET`) does not. Authentication is
-per-TCP-connection and is not remembered across reconnects.
+per-connection (per-TCP-connection, or for the one USB serial connection)
+and is not remembered across reconnects; a serial client's `AUTH` has no
+effect on any TCP client's auth state, or vice versa — they're tracked
+completely separately.
 
 | Direction | Command | Description |
 |---|---|---|
@@ -419,9 +467,35 @@ Notes:
 - If `DEFAULT_BOOT_ANTENNA` is inactive at boot, the firmware selects the
   first active antenna instead; if every antenna is inactive, it boots onto
   `DEFAULT_BOOT_ANTENNA` anyway (there is no "all off" state).
-- Up to 6 clients can be connected simultaneously (the W5500 has 8 hardware
-  sockets total: one reserved for the listening TCP server, one reserved
-  for the UDP discovery responder below).
+- Up to 6 TCP clients can be connected simultaneously (the W5500 has 8
+  hardware sockets total: one reserved for the listening TCP server, one
+  reserved for the UDP discovery responder below), plus one USB serial
+  client at the same time — the two transports don't share this limit.
+
+### USB serial protocol
+
+The same line-based protocol above also runs over the Pico's USB (native
+CDC) serial port, at 115200 baud — a value native USB CDC ignores entirely
+(it always runs at full USB speed), required only because most serial APIs
+need *some* baud rate passed in.
+
+Opening the port (asserting DTR, which most serial libraries — including
+Python's `pyserial`, which the client uses — do automatically on open) is
+the serial equivalent of a TCP client connecting: the firmware immediately
+sends the same connect banner (`STATE`/`LABELS`/`ACTIVE`/`NAME`/`SERIAL`/
+`VERSION`) a new TCP client gets on accept, and resets that connection's
+auth state. Closing the port is the equivalent of disconnecting. Only one
+USB serial client can be connected at a time (there's exactly one Serial
+peripheral); a second attempt to open the port fails at the OS/driver level
+before ever reaching the firmware.
+
+Firmware debug output (`DEBUG_SERIAL` in the config block, on by default)
+shares this same port, so every debug line is prefixed `"# "` — a prefix no
+protocol reply/broadcast ever starts with — so a client reading the port
+can always tell debug text from a protocol line, regardless of whether
+`DEBUG_SERIAL` is compiled in. The client shows these lines live in a
+"Serial Log" window (see **Device discovery** above) rather than displaying
+or misinterpreting them as protocol traffic.
 
 ### UDP discovery protocol
 
@@ -477,6 +551,10 @@ against it — connecting/reconnecting, antenna selection and the
 active-flag enforcement, labels, device name/serial, admin login/password,
 and discovery — without a Pico on the bench. Stdlib-only (no `customtkinter`/
 `pynput` needed), state is in-memory and resets on restart.
+
+**It does not mock the USB serial transport** — there's no virtual/pty
+serial port stood up, so `SerialClient` and serial auto-detection can only
+be exercised against real hardware.
 
 ```
 python3 tools/mock_switch_server.py

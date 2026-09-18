@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Optional
 
+from .protocol import parse_line
+
 # Placeholder shown until the device's own LABELS message arrives. Labels
 # live on the device, not in this client's config, so any client can connect
 # cold and see the real names.
@@ -164,43 +166,11 @@ class NetworkClient(threading.Thread):
             pass
 
     def _handle_line(self, line: str) -> None:
-        sep = line.find(" ")
-        verb = (line[:sep] if sep != -1 else line).upper()
-        rest = line[sep + 1 :] if sep != -1 else ""
-
-        if verb == "STATE" and rest:
-            try:
-                antenna = int(rest)
-            except ValueError:
-                return
-            self._ui_queue.put({"type": "state", "antenna": antenna})
-        elif verb == "LABELS":
-            # Rest of the line is "|"-separated label text, which may itself
-            # contain spaces, so it must not be split on whitespace.
-            labels = {i + 1: text for i, text in enumerate(rest.split("|")[:6])}
-            self._ui_queue.put({"type": "labels", "labels": labels})
-        elif verb == "ACTIVE":
-            active = {i + 1: flag == "1" for i, flag in enumerate(rest.split("|")[:6])}
-            self._ui_queue.put({"type": "active", "active": active})
-        elif verb == "NAME":
-            self._ui_queue.put({"type": "name", "name": rest})
-        elif verb == "SERIAL":
-            self._ui_queue.put({"type": "serial", "serial": rest})
-        elif verb == "VERSION":
-            self._ui_queue.put({"type": "firmware", "firmware": rest})
-        elif verb == "AUTHOK":
-            self._ui_queue.put({"type": "auth", "success": True, "message": "Logged in"})
-        elif verb == "AUTHERR":
-            self._ui_queue.put(
-                {"type": "auth", "success": False, "message": rest or "authentication failed"}
-            )
-        elif verb == "PWOK":
-            self._ui_queue.put({"type": "pwchange", "success": True})
-        elif verb == "ERR":
-            message = line[4:] if len(line) > 4 else "unknown error"
-            self._ui_queue.put({"type": "error", "message": message})
         # PONG is consumed by the caller before reaching here; unrecognized
-        # lines are ignored.
+        # lines are ignored (parse_line returns None for those).
+        msg = parse_line(line)
+        if msg is not None:
+            self._ui_queue.put(msg)
 
     def _post_status(self, value: str) -> None:
         self._ui_queue.put({"type": "status", "value": value})
