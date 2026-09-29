@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact_name: 1mufSwitcher-windows-x64.exe
+            artifact_name: 1mufSwitcher-windows-x64-setup.exe
           # macos-14 is Apple Silicon (arm64); PyInstaller doesn't
           # cross-compile, so this must run natively on an arm64 runner.
           - os: macos-14
@@ -36,12 +36,23 @@ jobs:
       - name: Build
         run: pyinstaller packaging/antenna_switch.spec
 
+      # Wraps PyInstaller's onedir output (dist/1mufSwitcher/) in a
+      # per-user Inno Setup installer -- see installer/1mufSwitcher.iss for
+      # why this is onedir + installer rather than a single onefile exe.
+      - name: Build installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ inputs.version }}" installer\1mufSwitcher.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package (Windows)
         if: runner.os == 'Windows'
         # Move-Item (not Rename-Item) so the result lands at the repo root,
         # matching where the upload-artifact step below looks for it --
         # Rename-Item alone would leave it inside dist/.
-        run: Move-Item dist/1mufSwitcher.exe ${{ matrix.artifact_name }}
+        run: Move-Item dist/1mufSwitcher-Setup-${{ inputs.version }}.exe ${{ matrix.artifact_name }}
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -73,5 +84,5 @@ jobs:
           tag_name: v${{ inputs.version }}
           name: v${{ inputs.version }}
           files: |
-            dist/1mufSwitcher-windows-x64.exe
+            dist/1mufSwitcher-windows-x64-setup.exe
             dist/1mufSwitcher-macos-arm64.zip

@@ -2,8 +2,10 @@
 """PyInstaller spec for the 1mufSwitcher desktop client.
 
 Build with: pyinstaller packaging/antenna_switch.spec
-Produces a single-file windowed executable on Windows (dist/1mufSwitcher.exe)
-or a .app bundle on macOS (dist/1mufSwitcher.app). No custom icon is set --
+Produces a windowed onedir build on both platforms: dist/1mufSwitcher/
+(1mufSwitcher.exe + _internal/) on Windows, which installer/1mufSwitcher.iss
+then wraps into a setup exe, and a .app bundle on macOS
+(dist/1mufSwitcher.app). No custom icon is set --
 add one under packaging/ and pass icon=... to EXE/BUNDLE below if needed.
 """
 
@@ -43,46 +45,37 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# Onedir (EXE + COLLECT) on both platforms, never onefile:
+# - macOS: a .app bundle is inherently a directory, and PyInstaller >=6
+#   deprecates (v7 will error on) combining onefile with a windowed BUNDLE.
+# - Windows: a onefile exe re-extracts its whole bundle (Python, Tcl/Tk,
+#   customtkinter, ...) to %TEMP% on every launch, with antivirus scanning
+#   each file -- most of the startup time. The Inno Setup installer
+#   (installer/1mufSwitcher.iss) does that extraction once, at install time.
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="1mufSwitcher",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name="1mufSwitcher",
+)
+
 if sys.platform == "darwin":
-    # A macOS .app bundle is inherently a directory, not a single file --
-    # PyInstaller >=6 deprecates (and v7 will error on) combining onefile
-    # with a windowed BUNDLE, so this side builds onedir + COLLECT instead.
-    exe = EXE(
-        pyz,
-        a.scripts,
-        [],
-        exclude_binaries=True,
-        name="1mufSwitcher",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=False,
-    )
-    coll = COLLECT(
-        exe,
-        a.binaries,
-        a.datas,
-        strip=False,
-        upx=False,
-        name="1mufSwitcher",
-    )
     app = BUNDLE(
         coll,
         name="1mufSwitcher.app",
         bundle_identifier="com.muumif.onemufswitcher",
-    )
-else:
-    exe = EXE(
-        pyz,
-        a.scripts,
-        a.binaries,
-        a.datas,
-        [],
-        name="1mufSwitcher",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=False,
     )

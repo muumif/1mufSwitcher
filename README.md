@@ -162,17 +162,37 @@ GitHub Actions rather than committed to the repo:
 1. In the GitHub repo, open the **Actions** tab → **Build client** →
    **Run workflow**, and enter a version (e.g. `0.1.0`).
 2. Once it finishes, a GitHub **Release** tagged `v0.1.0` appears with
-   `1mufSwitcher-windows-x64.exe` (Windows) and
+   `1mufSwitcher-windows-x64-setup.exe` (Windows installer) and
    `1mufSwitcher-macos-arm64.zip` (macOS, Apple Silicon only — Intel Macs
    aren't built) attached.
 3. Distribute those files manually; there's no auto-update, so users
    re-download a new release themselves when one is needed.
 
-The build itself is `packaging/antenna_switch.spec` (a PyInstaller spec)
-driven by `.github/workflows/build.yml`. To build locally instead:
+**Windows installer.** A per-user installer (no admin prompt) that installs
+to `%LOCALAPPDATA%\Programs\1mufSwitcher`, adds a Start menu entry, and
+offers two optional checkboxes (both off by default): start on Windows
+sign-in, and a desktop shortcut. Running a newer setup over an existing
+install upgrades it in place (closing the running app first); settings in
+`%APPDATA%\AntennaSwitch` (saved devices, hotkeys, band assignments,
+OmniRig settings) are kept across upgrades and uninstalls. It replaces the
+older single `1mufSwitcher.exe` download: that onefile exe re-extracted its
+whole bundle to `%TEMP%` on every launch, which was most of its startup
+time; the installer does that extraction once. If you used the old exe,
+just delete it and run the installer — settings carry over.
+
+The build itself is `packaging/antenna_switch.spec` (a PyInstaller spec,
+onedir on both platforms) plus, on Windows, `installer/1mufSwitcher.iss`
+(an [Inno Setup 6](https://jrsoftware.org/isinfo.php) script), both driven
+by `.github/workflows/build.yml`. To build locally instead:
 `pip install -r client/requirements.txt pyinstaller && pyinstaller
-packaging/antenna_switch.spec` — output lands in `dist/`. PyInstaller
-doesn't cross-compile, so a given machine can only build for its own OS.
+packaging/antenna_switch.spec` — output lands in `dist/` (`dist/1mufSwitcher/`
+on Windows, `dist/1mufSwitcher.app` on macOS). On Windows, then build the
+installer with Inno Setup 6 installed:
+```
+"%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\1mufSwitcher.iss
+```
+which writes `dist\1mufSwitcher-Setup-0.1.0.exe`. PyInstaller doesn't
+cross-compile, so a given machine can only build for its own OS.
 
 ### Device browser
 
