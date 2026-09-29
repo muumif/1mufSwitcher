@@ -219,7 +219,7 @@ class MainWindow(ctk.CTkToplevel):
         self._band_switch.configure(
             enabled=settings["enabled"],
             debounce_s=settings["band_debounce_s"],
-            band_map={n: a.get("band", "") for n, a in assignments.items()},
+            band_map={n: a.get("bands", []) for n, a in assignments.items()},
             priorities={n: a.get("priority", 0) for n, a in assignments.items()},
             ptt_lockout=settings["ptt_lockout"],
         )

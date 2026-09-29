@@ -36,7 +36,7 @@ class BandSwitchController:
         self._now = now
         self.enabled = False
         self.debounce_s = 2.0
-        self.band_map: dict[int, str] = {}
+        self.band_map: dict[int, set[str]] = {}
         self.priorities: dict[int, int] = {}
         self.ptt_lockout = True
         self.tx_active = False
@@ -50,16 +50,17 @@ class BandSwitchController:
         self,
         enabled: bool,
         debounce_s: float,
-        band_map: dict[int, str],
+        band_map: dict[int, list[str]],
         priorities: Optional[dict[int, int]] = None,
         ptt_lockout: bool = True,
     ) -> None:
         self.enabled = enabled
         self.debounce_s = debounce_s
         self.ptt_lockout = ptt_lockout
-        # Only keep entries that actually name a band; "(none)"/"" means
-        # that antenna isn't auto-switch eligible.
-        self.band_map = {n: b for n, b in band_map.items() if b}
+        # Each antenna may cover several bands. Only keep antennas that
+        # name at least one; an empty list means that antenna isn't
+        # auto-switch eligible.
+        self.band_map = {n: set(bands) - {""} for n, bands in band_map.items() if any(bands)}
         self.priorities = dict(priorities) if priorities else {}
         if not enabled:
             self._candidate_band = None
@@ -125,7 +126,7 @@ class BandSwitchController:
         # the highest priority wins; ties (including the common case where
         # neither has an explicit priority) fall back to the lowest antenna
         # number, so the choice is always deterministic.
-        candidates = [n for n in self.band_map if self.band_map[n] == band]
+        candidates = [n for n in self.band_map if band in self.band_map[n]]
         if not candidates:
             return None
         return max(candidates, key=lambda n: (self.priorities.get(n, 0), -n))

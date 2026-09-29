@@ -45,9 +45,9 @@ DEFAULT_CONFIG = {
         "ptt_lockout": True,
     },
     # Per-device antenna->band assignments for OmniRig auto-switching, e.g.
-    # {"192.168.1.50:5000": {"1": {"band": "40m", "priority": 0}, ...}}.
-    # "priority" breaks ties when more than one antenna is assigned to the
-    # same band (higher wins; see band_switch.BandSwitchController). Local-
+    # {"192.168.1.50:5000": {"1": {"bands": ["40m", "20m"], "priority": 0}, ...}}.
+    # An antenna may cover any number of bands. "priority" breaks ties when
+    # more than one antenna is assigned to the same band (higher wins; see band_switch.BandSwitchController). Local-
     # only, like hotkeys, and keyed by "ip:port" rather than device serial
     # -- simpler than replicating upsert_device's serial-first matching, at
     # the cost of a mapping going stale if a device's IP changes before
@@ -210,13 +210,19 @@ class ConfigManager:
                         entry = mapping.get(str(n))
                         if not isinstance(entry, dict):
                             continue
-                        band = entry.get("band", "")
+                        bands = entry.get("bands")
+                        if bands is None:
+                            # Pre-multi-band configs stored a single
+                            # "band" string per antenna.
+                            legacy = entry.get("band", "")
+                            bands = [legacy] if legacy else []
+                        if not isinstance(bands, list):
+                            bands = []
+                        bands = [b for b in bands if isinstance(b, str) and b]
                         priority = entry.get("priority", 0)
-                        if not isinstance(band, str):
-                            band = ""
                         if not isinstance(priority, int) or isinstance(priority, bool):
                             priority = 0
-                        clean[str(n)] = {"band": band, "priority": priority}
+                        clean[str(n)] = {"bands": bands, "priority": priority}
                     if clean:
                         config["antenna_bands"][device_key] = clean
         return config
@@ -406,13 +412,13 @@ class ConfigManager:
         return f"serial:{serial}"
 
     def get_antenna_bands(self, device_key: str) -> dict[int, dict]:
-        """Returns {n: {"band": str, "priority": int}} for antennas 1-6.
+        """Returns {n: {"bands": list[str], "priority": int}} for antennas 1-6.
         "priority" breaks ties when more than one antenna is assigned to
         the same band -- higher wins (see BandSwitchController)."""
         mapping = self._config["antenna_bands"].get(device_key, {})
         return {
             n: {
-                "band": mapping.get(str(n), {}).get("band", ""),
+                "bands": list(mapping.get(str(n), {}).get("bands", [])),
                 "priority": mapping.get(str(n), {}).get("priority", 0),
             }
             for n in range(1, 7)
@@ -421,7 +427,7 @@ class ConfigManager:
     def set_antenna_bands(self, device_key: str, assignments: dict[int, dict]) -> None:
         self._config["antenna_bands"][device_key] = {
             str(n): {
-                "band": str(assignments.get(n, {}).get("band", "")),
+                "bands": [str(b) for b in assignments.get(n, {}).get("bands", []) if b],
                 "priority": int(assignments.get(n, {}).get("priority", 0)),
             }
             for n in range(1, 7)

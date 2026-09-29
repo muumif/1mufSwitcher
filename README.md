@@ -223,8 +223,8 @@ Once connected, use the **Menu** in the top-left of the control window for:
     broadcasts it to every other connected client, so a client that's
     never connected before still sees the real name. **Requires an admin
     login**, same as Antenna.
-  - **Bands** tab — assign a band (160m–70cm) and a **Priority** to each
-    antenna slot, used by OmniRig auto-switching (see **OmniRig
+  - **Bands** tab — tick one or more bands (160m–70cm) for each antenna
+    slot and give it a **Priority**, used by OmniRig auto-switching (see **OmniRig
     integration** below) to pick the right antenna for the rig's current
     frequency, and to break ties when more than one antenna covers the
     same band. Local to this client machine, like Hotkeys; no admin login
@@ -365,8 +365,9 @@ to; when enabled (Settings → OmniRig tab), this client polls it for the
 rig's VFO frequency and PTT (transmit) state — entirely client-side, nothing
 about it is sent to or known by the antenna switch itself.
 
-- **Band-based auto-switching.** Assign a band to each antenna in the
-  Settings → Bands tab (e.g. antenna 3 → 40m). When OmniRig reports a
+- **Band-based auto-switching.** Tick the bands each antenna covers in the
+  Settings → Bands tab (e.g. antenna 3 → 40m, antenna 4 → 20m + 15m + 10m
+  for a tribander). When OmniRig reports a
   frequency in that band, this client sends the matching `SET`
   automatically, the same as if you'd clicked the button. If more than one
   antenna is assigned to the same band (e.g. two different 40m antennas),

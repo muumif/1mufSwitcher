@@ -24,7 +24,7 @@ from ..hotkeys import HotkeyRecorder
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
-NO_BAND = "(none)"
+BAND_COLUMNS = 5
 
 
 class SettingsWindow(ctk.CTkToplevel):
@@ -247,15 +247,16 @@ class _DeviceTab(ctk.CTkFrame):
 
 
 class _BandsTab(ctk.CTkFrame):
-    """Local-only: which band each antenna slot is for, used by
+    """Local-only: which bands each antenna slot covers, used by
     BandSwitchController to auto-switch on OmniRig frequency changes.
-    Priority breaks ties when more than one antenna shares a band.
+    An antenna can cover any number of bands. Priority breaks ties when
+    more than one antenna shares a band.
     """
 
     def __init__(self, parent: ctk.CTkBaseClass, master: "MainWindow") -> None:
         super().__init__(parent, fg_color="transparent")
         self._master_window = master
-        self._band_vars: dict[int, ctk.StringVar] = {}
+        self._band_vars: dict[int, dict[str, ctk.BooleanVar]] = {}
         self._priority_entries: dict[int, ctk.CTkEntry] = {}
         self._label_widgets: dict[int, ctk.CTkLabel] = {}
 
@@ -265,40 +266,43 @@ class _BandsTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             self,
-            text="Assign a band to each antenna so it's picked\n"
+            text="Tick the bands each antenna covers so it's picked\n"
             "automatically when OmniRig reports that band. If more than\n"
             "one antenna shares a band, the higher Priority wins.",
             justify="center",
             text_color=("gray30", "gray70"),
         ).pack(pady=(4, 8))
 
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=(0, 4))
-        ctk.CTkLabel(header, text="", anchor="w").pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(header, text="Pri.", text_color=("gray30", "gray70"), width=40).pack(
-            side="right", padx=(0, 6)
-        )
-
         form_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
         form_frame.pack(fill="both", expand=True, pady=(0, 8))
 
         current = master.config.get_antenna_bands(master.device_key)
-        choices = [NO_BAND] + BAND_NAMES
         for n in range(1, 7):
             row = ctk.CTkFrame(form_frame, fg_color="transparent")
-            row.pack(fill="x", pady=(6, 0))
-            label = ctk.CTkLabel(row, text=master.labels[n], anchor="w")
+            row.pack(fill="x", pady=(10 if n > 1 else 4, 0))
+            label = ctk.CTkLabel(row, text=master.labels[n], anchor="w", font=ctk.CTkFont(weight="bold"))
             label.pack(side="left", fill="x", expand=True)
             self._label_widgets[n] = label
-
-            band_var = ctk.StringVar(value=current[n]["band"] or NO_BAND)
-            self._band_vars[n] = band_var
-            ctk.CTkOptionMenu(row, values=choices, variable=band_var, width=110).pack(side="right")
 
             priority_entry = ctk.CTkEntry(row, width=40, justify="center")
             priority_entry.insert(0, str(current[n]["priority"]))
             priority_entry.pack(side="right", padx=(0, 6))
             self._priority_entries[n] = priority_entry
+            ctk.CTkLabel(row, text="Priority", text_color=("gray30", "gray70")).pack(
+                side="right", padx=(0, 6)
+            )
+
+            grid = ctk.CTkFrame(form_frame, fg_color="transparent")
+            grid.pack(fill="x", padx=(8, 0), pady=(2, 0))
+            selected = set(current[n]["bands"])
+            self._band_vars[n] = {}
+            for i, band in enumerate(BAND_NAMES):
+                var = ctk.BooleanVar(value=band in selected)
+                self._band_vars[n][band] = var
+                ctk.CTkCheckBox(
+                    grid, text=band, variable=var, width=60,
+                    checkbox_width=18, checkbox_height=18,
+                ).grid(row=i // BAND_COLUMNS, column=i % BAND_COLUMNS, sticky="w", padx=(0, 4), pady=2)
 
     def refresh_labels(self) -> None:
         for n, label in self._label_widgets.items():
@@ -307,13 +311,12 @@ class _BandsTab(ctk.CTkFrame):
     def _on_save(self) -> None:
         assignments = {}
         for n in range(1, 7):
-            band = self._band_vars[n].get()
-            band = "" if band == NO_BAND else band
+            bands = [band for band, var in self._band_vars[n].items() if var.get()]
             try:
                 priority = int(self._priority_entries[n].get())
             except ValueError:
                 priority = 0
-            assignments[n] = {"band": band, "priority": priority}
+            assignments[n] = {"bands": bands, "priority": priority}
         self._master_window.config.set_antenna_bands(self._master_window.device_key, assignments)
         self._master_window.apply_band_map(assignments)
 
